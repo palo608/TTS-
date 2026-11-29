@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="sk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Čítač textu</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Čítač">
+<meta name="theme-color" content="#0f766e">
+<style>
+:root{--bg:#f3f5f7;--surface:#fff;--ink:#14202b;--muted:#5b6b78;--line:#d5dde3;--accent:#0f766e;--on-accent:#fff;--danger:#b42318;
+  box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f1a22;--surface:#17252f;--ink:#e8eef2;--muted:#93a4b0;--line:#2a3b47;--accent:#2dd4bf;--on-accent:#04201c;--danger:#f97066;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 16px 40px;display:grid;gap:16px}
+h1{font-size:1.5rem;margin:0;letter-spacing:-.01em}
+p.sub{margin:0;color:var(--muted);font-size:.95rem}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px;display:grid;gap:12px}
+label{display:grid;gap:4px;font-size:.9rem;color:var(--muted)}
+select,textarea,input[type=range]{width:100%;font:inherit;color:var(--ink)}
+select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px}
+textarea{min-height:240px;resize:vertical;line-height:1.55}
+button,.btn{font:inherit;font-weight:600;border:0;border-radius:12px;padding:14px 16px;background:var(--accent);color:var(--on-accent);width:100%;text-align:center;cursor:pointer;display:block}
+button.alt,.btn.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.45}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#preview{max-width:100%;max-height:180px;border-radius:10px;justify-self:start;display:none}
+#status{font-size:.9rem;color:var(--muted);min-height:1.3em}
+#status.err{color:var(--danger)}
+progress{width:100%;height:8px;display:none}
+input[type=file]{display:none}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Čítač textu</h1>
+    <p class="sub">Odfoť dokument alebo vyber fotku. Text sa rozpozná a prečíta nahlas.</p>
+  </header>
+
+  <section class="card" aria-label="Vstup">
+    <label class="btn" for="file">Odfotiť alebo vybrať fotku</label>
+    <input id="file" type="file" accept="image/*">
+    <img id="preview" alt="Náhľad vybranej fotky">
+    <label>Jazyk dokumentu
+      <select id="lang"></select>
+    </label>
+    <progress id="bar" max="100" value="0"></progress>
+    <div id="status" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="card" aria-label="Rozpoznaný text">
+    <label>Rozpoznaný text (môžeš ho upraviť)
+      <textarea id="text" placeholder="Tu sa objaví text z fotky. Môžeš ho aj vložiť alebo napísať."></textarea>
+    </label>
+    <div class="row">
+      <button id="play">Čítať</button>
+      <button id="stop" class="alt" disabled>Zastaviť</button>
+    </div>
+  </section>
+
+  <section class="card" aria-label="Hlas">
+    <label>Hlas
+      <select id="voice"></select>
+    </label>
+    <label>Rýchlosť: <span id="rateVal">1,0</span>×
+      <input id="rate" type="range" min="0.5" max="1.5" step="0.05" value="1">
+    </label>
+    <p class="sub" id="voiceHint">Lepšie hlasy si stiahneš v Nastavenia → Prístupnosť → Hovorený obsah → Hlasy.</p>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const LANGS = [
+  { name: 'Slovenčina', ocr: 'slk', speech: 'sk' },
+  { name: 'Slovenčina + angličtina', ocr: 'slk+eng', speech: 'sk' },
+  { name: 'Čeština', ocr: 'ces', speech: 'cs' },
+  { name: 'Angličtina', ocr: 'eng', speech: 'en' },
+  { name: 'Nemčina', ocr: 'deu', speech: 'de' }
+];
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+};
+
+/* ---------- jazyk a hlasy ---------- */
+LANGS.forEach((l, i) => $('lang').add(new Option(l.name, i)));
+$('lang').value = store.get('lang', '0');
+const cur = () => LANGS[+$('lang').value] || LANGS[0];
+
+function fillVoices() {
+  const all = speechSynthesis.getVoices();
+  const pref = cur().speech;
+  const quality = v => /premium|prémiov|enhanced|zlepšen/i.test(v.name) ? 0 : 1;
+  const list = all.filter(v => v.lang.toLowerCase().startsWith(pref)).sort((a, b) => quality(a) - quality(b));
+  const sel = $('voice');
+  sel.innerHTML = '';
+  list.forEach(v => sel.add(new Option(v.name + (quality(v) === 0 ? ' (kvalitný)' : ''), v.voiceURI)));
+  if (!list.length) sel.add(new Option('Predvolený hlas systému', ''));
+  const saved = store.get('voice-' + pref, '');
+  if (list.some(v => v.voiceURI === saved)) sel.value = saved;
+  $('voiceHint').style.display = list.some(v => quality(v) === 0) ? 'none' : 'block';
+}
+if ('speechSynthesis' in window) {
+  fillVoices();
+  speechSynthesis.onvoiceschanged = fillVoices;
+} else {
+  setStatus('Tento prehliadač nepodporuje čítanie nahlas.', true);
+}
+$('lang').onchange = () => { store.set('lang', $('lang').value); fillVoices(); };
+$('voice').onchange = () => store.set('voice-' + cur().speech, $('voice').value);
+$('rate').value = store.get('rate', '1');
+$('rateVal').textContent = (+$('rate').value).toFixed(1).replace('.', ',');
+$('rate').oninput = () => {
+  $('rateVal').textContent = (+$('rate').value).toFixed(1).replace('.', ',');
+  store.set('rate', $('rate').value);
+};
+
+/* ---------- čítanie nahlas ---------- */
+let chunks = [], idx = 0, gen = 0, state = 'idle'; // idle | playing | paused
+
+function splitText(t) {
+  const parts = t.replace(/\r/g, '').split(/(?<=[.!?…])\s+|\n+/).map(s => s.trim()).filter(Boolean);
+  const out = []; let c = '';
+  for (const p of parts) {
+    if (c && (c + ' ' + p).length > 220) { out.push(c); c = p; }
+    else c = c ? c + ' ' + p : p;
+  }
+  if (c) out.push(c);
+  return out;
+}
+function speakNext() {
+  if (state !== 'playing') return;
+  if (idx >= chunks.length) return finish();
+  const my = gen;
+  const u = new SpeechSynthesisUtterance(chunks[idx]);
+  const v = speechSynthesis.getVoices().find(x => x.voiceURI === $('voice').value);
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = cur().speech;
+  u.rate = +$('rate').value;
+  u.onend = () => { if (my === gen) { idx++; speakNext(); } };
+  u.onerror = e => {
+    if (my !== gen || e.error === 'canceled' || e.error === 'interrupted') return;
+    idx++; speakNext();
+  };
+  setStatus('Čítam vetu ' + (idx + 1) + ' z ' + chunks.length);
+  speechSynthesis.speak(u);
+}
+function finish() {
+  state = 'idle'; gen++;
+  $('play').textContent = 'Čítať'; $('stop').disabled = true;
+  setStatus('Hotovo.');
+}
+$('play').onclick = () => {
+  if (state === 'playing') {            // pauza
+    state = 'paused'; gen++; speechSynthesis.cancel();
+    $('play').textContent = 'Pokračovať'; setStatus('Pozastavené.');
+  } else if (state === 'paused') {      // pokračovanie od začiatku vety
+    state = 'playing'; $('play').textContent = 'Pozastaviť'; speakNext();
+  } else {                              // nové čítanie
+    const t = $('text').value.trim();
+    if (!t) return setStatus('Najprv pridaj text alebo vyber fotku.', true);
+    gen++; speechSynthesis.cancel();
+    chunks = splitText(t); idx = 0; state = 'playing';
+    $('play').textContent = 'Pozastaviť'; $('stop').disabled = false;
+    speakNext();
+  }
+};
+$('stop').onclick = () => { gen++; speechSynthesis.cancel(); finish(); setStatus('Zastavené.'); };
+
+/* ---------- OCR ---------- */
+function setStatus(msg, isErr) { $('status').textContent = msg; $('status').className = isErr ? 'err' : ''; }
+
+async function toCanvas(file) {
+  let src;
+  try { src = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch (e) {
+    src = await new Promise((ok, no) => {
+      const im = new Image(); im.onload = () => ok(im); im.onerror = no;
+      im.src = URL.createObjectURL(file);
+    });
+  }
+  const w = src.width || src.naturalWidth, h = src.height || src.naturalHeight;
+  const s = Math.min(1, 2200 / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * s); c.height = Math.round(h * s);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+const STEP = { 'loading tesseract core': 'Načítavam OCR', 'loading language traineddata': 'Sťahujem jazyk', 'initializing api': 'Pripravujem', 'recognizing text': 'Rozpoznávam text' };
+
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const pv = $('preview'); pv.src = URL.createObjectURL(f); pv.style.display = 'block';
+  $('stop').click();
+  $('bar').style.display = 'block'; $('bar').value = 0;
+  try {
+    setStatus('Pripravujem obrázok…');
+    const canvas = await toCanvas(f);
+    const res = await Tesseract.recognize(canvas, cur().ocr, {
+      logger: m => {
+        if (!m.status) return;
+        $('bar').value = Math.round((m.progress || 0) * 100);
+        setStatus((STEP[m.status] || m.status) + ' ' + Math.round((m.progress || 0) * 100) + ' %');
+      }
+    });
+    const clean = res.data.text
+      .replace(/-\n(?=\p{Ll})/gu, '')
+      .replace(/([^\n])\n(?!\n)/g, '$1 ')
+      .replace(/[ \t]+/g, ' ').trim();
+    $('text').value = clean;
+    setStatus(clean ? 'Text je pripravený. Stlač Čítať.' : 'Nepodarilo sa nájsť žiadny text. Skús ostrejšiu fotku alebo iný jazyk.', !clean);
+  } catch (err) {
+    setStatus('Rozpoznávanie zlyhalo. Skontroluj internet a skús znova.', true);
+  } finally {
+    $('bar').style.display = 'none'; e.target.value = '';
+  }
+};
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
